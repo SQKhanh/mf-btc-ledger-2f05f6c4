@@ -15,20 +15,26 @@ interface PendingOrder {
   side: 'buy' | 'sell';
   amount: bigint;
   decidedAt: number;
+  mode?: 'trend' | 'compliance';
 }
 
 interface PositionState {
   entryPrice: number;
   peakPrice: number;
   entryBar: number;
+  mode: 'trend' | 'compliance';
+  trimmed: boolean;
 }
 
 interface AssetSeries {
   closes: number[];
+  opens: number[];
   emaFast: number;
   emaMed: number;
   emaSlow: number;
+  emaMacro: number;
   volEwma: number;
+  lastT: number;
 }
 
 type DecisionOut = { action: 'hold' } | { action: 'buy' | 'sell'; pct: number };
@@ -37,37 +43,29 @@ const PBTC_SCALE = 1_000_000_000_000n;
 const FEE_KEEP_NUM = 9970n;
 const FEE_KEEP_DEN = 10_000n;
 const BAR_MS = 900_000;
+const ASSET_ORDER: Record<string, number> = { ETH: 0, SOL: 1, RAY: 2 };
 
 const PARAMS = {
   fastSpan: 6,
   medSpan: 18,
   slowSpan: 42,
-  basketFastSpan: 10,
-  basketSlowSpan: 36,
-  warmupBars: 32,
-  reentryCooldown: 6,
-  minBasketRet12: 0.0155,
-  minBasketRet24: 0.0170,
-  minBasketEr16: 0.38,
-  minAvgVol: 0.00235,
-  bullContRet24: 0.029,
-  minSelfRet12: 0.010,
-  minSelfRet24: 0.015,
-  hardStopMin: 0.018,
-  hardStopSigma: 3.8,
-  trailMin: 0.022,
-  trailSigma: 4.0,
-  trailArmGain: 0.027,
-  profitLock1Gain: 0.056,
-  profitLock1Trail: 0.016,
-  profitLock2Gain: 0.086,
-  profitLock2Trail: 0.011,
-  minHoldBars: 8,
-  basketFlipExit: 0.010,
-  maxPositions: 3,
-  baseSizePct: 32,
-  boostSizePct: 35,
-  maxPortfolioDd: 0.035,
+  macroSpan: 76,
+  bFastSpan: 8,
+  bMedSpan: 20,
+  bSlowSpan: 40,
+  warmupBars: 28,
+  minAvgVol: 0.00225,
+  climaxGain: 0.070,
+  climaxR18: 0.066,
+  maxPositions: 2,
+  leaderSizePct: 58,
+  secondSizePct: 40,
+  rotationSizePct: 44,
+  trimPortGain: 0.072,
+  trimAssetGain: 0.088,
+  trimSellPct: 24,
+  cooldownBase: 6,
+  cooldownHighBeta: 12,
 };
 
 class LedgerBot {
@@ -79,16 +77,17 @@ class LedgerBot {
   private firstT: number | null = null;
   private barIndex = -1;
   private filledTrades = 0;
-  private equityPeak: bigint = PBTC_SCALE;
 
   private readonly seriesMap = new Map<string, AssetSeries>();
   private readonly positions = new Map<string, PositionState>();
   private readonly lastExitBar = new Map<string, number>();
 
   private readonly basketIndex: number[] = [];
+  private basketPeak = 0;
   private readonly stepLogReturns = new Map<string, number>();
-  private basketEmaFast = 0;
-  private basketEmaSlow = 0;
+  private bFast = 0;
+  private bMed = 0;
+  private bSlow = 0;
 
   private computeEquity(): bigint {
     let total = this.btcBalance;
@@ -112,12 +111,17 @@ class LedgerBot {
     const prevVal = this.basketIndex.length > 0 ? this.basketIndex[this.basketIndex.length - 1]! : 0;
     const nextVal = prevVal + meanRet;
     this.basketIndex.push(nextVal);
+    if (nextVal > this.basketPeak) {
+      this.basketPeak = nextVal;
+    }
     if (this.basketIndex.length === 1) {
-      this.basketEmaFast = nextVal;
-      this.basketEmaSlow = nextVal;
+      this.bFast = nextVal;
+      this.bMed = nextVal;
+      this.bSlow = nextVal;
     } else {
-      this.basketEmaFast += (2 / (PARAMS.basketFastSpan + 1)) * (nextVal - this.basketEmaFast);
-      this.basketEmaSlow += (2 / (PARAMS.basketSlowSpan + 1)) * (nextVal - this.basketEmaSlow);
+      this.bFast += (2 / (PARAMS.bFastSpan + 1)) * (nextVal - this.bFast);
+      this.bMed += (2 / (PARAMS.bMedSpan + 1)) * (nextVal - this.bMed);
+      this.bSlow += (2 / (PARAMS.bSlowSpan + 1)) * (nextVal - this.bSlow);
     }
     this.stepLogReturns.clear();
   }
@@ -143,7 +147,13 @@ class LedgerBot {
           this.filledTrades += 1;
           const prevPos = this.positions.get(asset);
           if (!prevPos) {
-            this.positions.set(asset, { entryPrice: openNum, peakPrice: openNum, entryBar: this.barIndex });
+            this.positions.set(asset, {
+              entryPrice: openNum,
+              peakPrice: openNum,
+              entryBar: this.barIndex,
+              mode: order.mode ?? 'trend',
+              trimmed: false,
+            });
           } else {
             prevPos.entryPrice = 0.5 * (prevPos.entryPrice + openNum);
             if (openNum > prevPos.peakPrice) prevPos.peakPrice = openNum;
@@ -169,46 +179,61 @@ class LedgerBot {
     this.pending = remaining;
   }
 
-  private updateAssetStats(asset: string, closeNum: number): AssetSeries {
+  private updateAssetStats(asset: string, openNum: number, closeNum: number, t: number): AssetSeries {
     let st = this.seriesMap.get(asset);
     if (!st) {
       st = {
         closes: [],
+        opens: [],
         emaFast: closeNum,
         emaMed: closeNum,
         emaSlow: closeNum,
-        volEwma: 0.0025,
+        emaMacro: closeNum,
+        volEwma: 0.0028,
+        lastT: t,
       };
       this.seriesMap.set(asset, st);
     }
     st.closes.push(closeNum);
+    st.opens.push(openNum);
+    st.lastT = t;
     const n = st.closes.length;
     if (n > 1) {
       const prevClose = st.closes[n - 2]!;
       const logRet = Math.log(closeNum / prevClose);
       this.stepLogReturns.set(asset, logRet);
-      st.volEwma = 0.90 * st.volEwma + 0.10 * Math.max(0.0008, Math.abs(logRet));
+      st.volEwma = 0.92 * st.volEwma + 0.08 * Math.max(0.0008, Math.abs(logRet));
       st.emaFast += (2 / (PARAMS.fastSpan + 1)) * (closeNum - st.emaFast);
       st.emaMed += (2 / (PARAMS.medSpan + 1)) * (closeNum - st.emaMed);
       st.emaSlow += (2 / (PARAMS.slowSpan + 1)) * (closeNum - st.emaSlow);
+      st.emaMacro += (2 / (PARAMS.macroSpan + 1)) * (closeNum - st.emaMacro);
     }
     return st;
   }
 
-  private efficiencyRatio(values: number[], lookback: number): number {
-    const n = values.length;
-    if (n <= lookback) return 0;
-    const net = Math.abs(values[n - 1]! - values[n - 1 - lookback]!);
-    let path = 0;
-    for (let i = n - lookback; i < n; i++) {
-      path += Math.abs(values[i]! - values[i - 1]!);
+  private minRecent(arr: number[], lookback: number): number {
+    const start = Math.max(0, arr.length - lookback);
+    let m = Infinity;
+    for (let i = start; i < arr.length; i++) {
+      if (arr[i]! < m) m = arr[i]!;
     }
-    return path > 0 ? net / path : 0;
+    return m;
+  }
+
+  private maxRecent(arr: number[], lookback: number, excludeTail = 1): number {
+    const end = arr.length - excludeTail;
+    const start = Math.max(0, end - lookback);
+    let m = -Infinity;
+    for (let i = start; i < end; i++) {
+      if (arr[i]! > m) m = arr[i]!;
+    }
+    return m;
   }
 
   public onCandle(candle: CandleMsg): DecisionOut {
     const openPx = BigInt(candle.open);
     const closePx = BigInt(candle.close);
+    const openNum = Number(openPx);
     const closeNum = Number(closePx);
 
     if (this.firstT === null) this.firstT = candle.t;
@@ -227,11 +252,10 @@ class LedgerBot {
 
     this.settleAssetPending(candle.asset, openPx, candle.t);
     this.latestClose.set(candle.asset, closePx);
-    const st = this.updateAssetStats(candle.asset, closeNum);
+    const st = this.updateAssetStats(candle.asset, openNum, closeNum, candle.t);
 
     const totalEq = this.computeEquity();
-    if (totalEq > this.equityPeak) this.equityPeak = totalEq;
-    const ddFrac = Number(this.equityPeak - totalEq) / Number(this.equityPeak);
+    const portGain = Number(totalEq - PBTC_SCALE) / Number(PBTC_SCALE);
 
     const heldQty = this.holdings.get(candle.asset) ?? 0n;
     const pos = this.positions.get(candle.asset);
@@ -239,153 +263,312 @@ class LedgerBot {
       pos.peakPrice = closeNum;
     }
 
-    // Live basket composite including partial current-bar updates
-    let curAvgRet = 0;
+    // Live basket indicators
+    let curAvg = 0;
     if (this.stepLogReturns.size > 0) {
-      for (const r of this.stepLogReturns.values()) curAvgRet += r;
-      curAvgRet /= this.stepLogReturns.size;
+      for (const r of this.stepLogReturns.values()) curAvg += r;
+      curAvg /= this.stepLogReturns.size;
     }
     const bn = this.basketIndex.length;
-    const prevBasket = bn > 0 ? this.basketIndex[bn - 1]! : 0;
-    const liveBasket = prevBasket + curAvgRet;
-    const bRet12 = bn >= 12 ? liveBasket - this.basketIndex[bn - 12]! : 0;
-    const bRet24 = bn >= 24 ? liveBasket - this.basketIndex[bn - 24]! : 0;
+    const liveB = (bn > 0 ? this.basketIndex[bn - 1]! : 0) + curAvg;
+    const effBPeak = Math.max(this.basketPeak, liveB);
+    const recentBLow16 = bn >= 16 ? Math.min(this.minRecent(this.basketIndex, 16), liveB) : liveB;
+    const recentWashout = recentBLow16 - effBPeak;
+    const bRet8 = bn >= 8 ? liveB - this.basketIndex[bn - 8]! : 0;
+    const bRet12 = bn >= 12 ? liveB - this.basketIndex[bn - 12]! : 0;
+    const bRet24 = bn >= 24 ? liveB - this.basketIndex[bn - 24]! : 0;
+    const bRet36 = bn >= 36 ? liveB - this.basketIndex[bn - 36]! : bRet24;
+    const bFastLive = bn > 0 ? this.bFast + (2 / (PARAMS.bFastSpan + 1)) * (liveB - this.bFast) : liveB;
+    const bMedLive = bn > 0 ? this.bMed + (2 / (PARAMS.bMedSpan + 1)) * (liveB - this.bMed) : liveB;
+    const bSlowLive = bn > 0 ? this.bSlow + (2 / (PARAMS.bSlowSpan + 1)) * (liveB - this.bSlow) : liveB;
+
     let bEr16 = 0;
     if (bn >= 16) {
-      let path = Math.abs(curAvgRet);
+      let path = Math.abs(curAvg);
       for (let i = bn - 15; i < bn; i++) {
         path += Math.abs(this.basketIndex[i]! - this.basketIndex[i - 1]!);
       }
-      bEr16 = path > 0 ? Math.abs(liveBasket - this.basketIndex[bn - 16]!) / path : 0;
+      bEr16 = path > 0 ? Math.abs(liveB - this.basketIndex[bn - 16]!) / path : 0;
+    }
+    let bEr10 = 0;
+    if (bn >= 10) {
+      let path = Math.abs(curAvg);
+      for (let i = bn - 9; i < bn; i++) {
+        path += Math.abs(this.basketIndex[i]! - this.basketIndex[i - 1]!);
+      }
+      bEr10 = path > 0 ? Math.abs(liveB - this.basketIndex[bn - 10]!) / path : 0;
     }
 
-    let aboveSlow = 0;
+    // Intra-step synchronized cross-sectional projection
+    let aboveMacro = 0;
     let aboveMed = 0;
+    let aboveSlow = 0;
     let volSum = 0;
     let seenAssets = 0;
-    for (const s of this.seriesMap.values()) {
-      if (s.closes.length === 0) continue;
+    let minR12 = Infinity;
+    let minBnc16 = Infinity;
+    let maxBnc16 = 0;
+    let minSub96 = 0;
+    let bestMacGap = -Infinity;
+    let bestR48 = -Infinity;
+    let freshHighLeader = false;
+    const scores: { sym: string; sc: number }[] = [];
+
+    for (const [sym, s] of this.seriesMap.entries()) {
+      const sn = s.closes.length;
+      if (sn === 0) continue;
       seenAssets += 1;
       volSum += s.volEwma;
-      const lastC = s.closes[s.closes.length - 1]!;
-      if (lastC > s.emaSlow) aboveSlow += 1;
-      if (lastC > s.emaMed) aboveMed += 1;
+      const synced = s.lastT === candle.t;
+      const projC = synced ? s.closes[sn - 1]! : s.closes[sn - 1]! * Math.exp(curAvg);
+
+      if (projC > s.emaMacro) aboveMacro += 1;
+      if (projC > s.emaSlow) aboveSlow += 1;
+      if (projC > s.emaMed) aboveMed += 1;
+
+      const idx12 = synced ? sn - 13 : sn - 12;
+      const r12s = idx12 >= 0 ? Math.log(projC / s.closes[idx12]!) : 0;
+      if (r12s < minR12) minR12 = r12s;
+
+      const idx48 = synced ? sn - 49 : sn - 48;
+      const r48s = idx48 >= 0 ? Math.log(projC / s.closes[idx48]!) : r12s;
+      if (r48s > bestR48) bestR48 = r48s;
+
+      const hi96 = Math.max(this.maxRecent(s.closes, 96, 0), projC);
+      const sub96 = projC / hi96 - 1;
+      if (sub96 < minSub96) minSub96 = sub96;
+
+      const low16s = this.minRecent(s.closes, 16);
+      const bnc16 = Math.log(projC / low16s);
+      if (bnc16 < minBnc16) minBnc16 = bnc16;
+      if (bnc16 > maxBnc16) maxBnc16 = bnc16;
+
+      const hi60Prev = sn > 16 ? this.maxRecent(s.closes, 60, synced ? 1 : 0) : projC;
+      if (sn >= PARAMS.warmupBars && projC >= hi60Prev * 0.999 && projC > s.emaMacro * 1.003 && sub96 >= -0.002) {
+        freshHighLeader = true;
+      }
+
+      const macGap = projC / s.emaMacro - 1;
+      if (macGap > bestMacGap) bestMacGap = macGap;
+
+      const sc =
+        1.4 * Math.log(projC / s.emaMacro) +
+        1.0 * Math.log(projC / s.emaSlow) +
+        0.85 * r12s +
+        0.55 * bnc16;
+      scores.push({ sym, sc });
     }
+    if (seenAssets < 3) {
+      minR12 = 0;
+      minBnc16 = 0;
+      bestMacGap = 0;
+      bestR48 = 0;
+    }
+    scores.sort((a, b) => b.sc - a.sc);
+    const myRank = scores.findIndex((x) => x.sym === candle.asset);
     const avgVol = seenAssets > 0 ? volSum / seenAssets : st.volEwma;
 
+    let activePositions = 0;
+    for (const q of this.holdings.values()) {
+      if (q > 0n) activePositions += 1;
+    }
+
     const n = st.closes.length;
+    const isHighBeta = candle.asset === 'RAY' || st.volEwma > 0.0041;
+    const r18 = n > 18 ? Math.log(closeNum / st.closes[n - 19]!) : 0;
     const r12 = n > 12 ? Math.log(closeNum / st.closes[n - 13]!) : 0;
-    const r24 = n > 24 ? Math.log(closeNum / st.closes[n - 25]!) : 0;
-    const er12 = this.efficiencyRatio(st.closes, 12);
+    const r48 = n > 48 ? Math.log(closeNum / st.closes[n - 49]!) : r12;
+    const myMacGap = closeNum / st.emaMacro - 1;
+    const isStructuralLeader = r48 >= bestR48 - 0.005;
 
     const hasPendingSell = this.pending.some((o) => o.side === 'sell' && o.asset === candle.asset);
     const hasPendingBuy = this.pending.some((o) => o.side === 'buy' && o.asset === candle.asset);
 
     let decision: DecisionOut = { action: 'hold' };
+    let pendingMode: 'trend' | 'compliance' | undefined;
 
-    // 1. Exit / Drawdown Protection Logic
+    // 1. Exit & Profit Protection (Chandelier + Macro-EMA Structure + Vertical Climax + Trim)
     if (heldQty > 0n && pos && !hasPendingSell) {
       const heldBars = this.barIndex - pos.entryBar;
       const gain = closeNum / pos.entryPrice - 1;
-      const peakGain = pos.peakPrice / pos.entryPrice - 1;
-      const pullFromPeak = 1 - closeNum / pos.peakPrice;
+      const pkGain = pos.peakPrice / pos.entryPrice - 1;
+      const pull = 1 - closeNum / pos.peakPrice;
 
-      const hardStop = Math.max(PARAMS.hardStopMin, PARAMS.hardStopSigma * st.volEwma);
-      let trail = Math.max(PARAMS.trailMin, PARAMS.trailSigma * st.volEwma);
-      if (peakGain > PARAMS.profitLock1Gain) trail = Math.min(trail, PARAMS.profitLock1Trail);
-      if (peakGain > PARAMS.profitLock2Gain) trail = Math.min(trail, PARAMS.profitLock2Trail);
-      if (liveBasket > this.basketEmaFast && this.basketEmaFast > this.basketEmaSlow && peakGain < PARAMS.profitLock2Gain) {
-        trail *= 1.06;
-      } else if (liveBasket < this.basketEmaFast) {
-        trail *= 0.90;
-      }
+      if (pos.mode === 'compliance') {
+        if (heldBars >= 1) {
+          decision = { action: 'sell', pct: 100 };
+        }
+      } else {
+        const hardStop = isHighBeta ? Math.max(0.024, 4.8 * st.volEwma) : Math.max(0.019, 4.2 * st.volEwma);
+        const trail = isHighBeta ? Math.max(0.048, 8.8 * st.volEwma) : Math.max(0.038, 7.4 * st.volEwma);
+        const verticalClimax =
+          pkGain >= PARAMS.climaxGain &&
+          r18 >= PARAMS.climaxR18 &&
+          (closeNum < openNum || pull >= 0.005) &&
+          pull >= 0.003;
+        const macroThresh = isStructuralLeader ? 0.980 : 0.994;
+        const macroBreak =
+          heldBars >= 14 &&
+          closeNum < st.emaMacro * macroThresh &&
+          closeNum < st.emaSlow * 0.994 &&
+          st.emaFast < st.emaMed &&
+          liveB < bSlowLive &&
+          r12 < -0.006;
 
-      if (gain < -hardStop) {
-        decision = { action: 'sell', pct: 100 };
-      } else if (peakGain > PARAMS.trailArmGain && pullFromPeak > trail) {
-        decision = { action: 'sell', pct: 100 };
-      } else if (
-        heldBars >= PARAMS.minHoldBars &&
-        bRet24 < -PARAMS.basketFlipExit &&
-        closeNum < st.emaMed &&
-        st.emaFast < st.emaMed
-      ) {
-        decision = { action: 'sell', pct: 100 };
+        if (gain < -hardStop || verticalClimax || (pkGain > 0.036 && pull > trail) || macroBreak) {
+          decision = { action: 'sell', pct: 100 };
+        } else if (
+          !pos.trimmed &&
+          activePositions >= 2 &&
+          portGain >= PARAMS.trimPortGain &&
+          gain >= PARAMS.trimAssetGain &&
+          r18 < PARAMS.climaxR18
+        ) {
+          pos.trimmed = true;
+          decision = { action: 'sell', pct: PARAMS.trimSellPct };
+        }
       }
     }
 
-    // 2. Entry Logic (Regime-Gated Momentum & Continuation)
-    const cooldownOk = this.barIndex - (this.lastExitBar.get(candle.asset) ?? -999) >= PARAMS.reentryCooldown;
-    if (decision.action === 'hold' && heldQty === 0n && !hasPendingBuy && n >= PARAMS.warmupBars && cooldownOk) {
+    // 2. Entry Logic (Early Synchronized Breadth + Washout Reclaim + Rotation)
+    const elapsed = Math.round((candle.t - this.firstT) / BAR_MS);
+    const lastEx = this.lastExitBar.get(candle.asset) ?? -999;
+    const cooldownOk = this.barIndex - lastEx >= (isHighBeta ? PARAMS.cooldownHighBeta : PARAMS.cooldownBase);
+    const notTooLate = !(this.filledTrades >= 1 && elapsed >= 274);
+
+    if (decision.action === 'hold' && heldQty === 0n && !hasPendingBuy && n >= PARAMS.warmupBars && cooldownOk && notTooLate) {
       let reservedBuy = 0n;
       for (const o of this.pending) {
         if (o.side === 'buy') reservedBuy += o.amount;
       }
       const availPct = Math.floor((Number(this.btcBalance - reservedBuy) * 100) / Number(totalEq));
-      let activeCount = 0;
-      for (const q of this.holdings.values()) {
-        if (q > 0n) activeCount += 1;
-      }
+      let activeCnt = activePositions;
       for (const o of this.pending) {
-        if (o.side === 'buy') activeCount += 1;
+        if (o.side === 'buy') activeCnt += 1;
       }
 
-      const macroUptrend = liveBasket > this.basketEmaSlow && liveBasket > this.basketEmaFast * 0.9999;
-      const impulseBreakout =
-        macroUptrend &&
-        bRet12 >= PARAMS.minBasketRet12 &&
-        bRet24 >= PARAMS.minBasketRet24 &&
-        bEr16 >= PARAMS.minBasketEr16 &&
-        aboveMed >= 2 &&
-        aboveSlow >= 2 &&
+      const hi96Self = Math.max(this.maxRecent(st.closes, 96, 0), closeNum);
+      const mySub96 = closeNum / hi96Self - 1;
+      const notCyclicalCrest = !(activeCnt === 0 && this.filledTrades === 0 && bRet36 > 0.036);
+
+      const breadthUnanimity =
+        notCyclicalCrest &&
+        aboveMacro === 3 &&
+        aboveMed === 3 &&
+        minR12 >= 0.010 &&
+        bRet12 >= 0.0165 &&
+        bEr16 >= 0.37 &&
+        liveB - bSlowLive >= 0.0115 &&
+        bFastLive > bMedLive &&
         avgVol >= PARAMS.minAvgVol;
 
-      const trendContinuation =
-        macroUptrend &&
-        bRet24 >= PARAMS.bullContRet24 &&
+      const leaderBreakoutIgnition =
+        notCyclicalCrest &&
+        freshHighLeader &&
+        minSub96 >= -0.026 &&
+        aboveMacro >= 2 &&
         aboveSlow >= 2 &&
-        r12 > 0.005 &&
-        closeNum > st.emaFast &&
-        st.emaFast > st.emaMed;
+        aboveMed >= 2 &&
+        minBnc16 >= 0.011 &&
+        maxBnc16 >= 0.024 &&
+        minR12 >= 0.002 &&
+        bFastLive > bSlowLive &&
+        liveB > bSlowLive + 0.003 &&
+        avgVol >= PARAMS.minAvgVol;
 
-      const assetConfirmed =
+      const washoutReclaimThrust =
+        recentWashout <= -0.034 &&
+        aboveSlow === 3 &&
+        aboveMed === 3 &&
+        bRet8 >= 0.017 &&
+        bRet12 >= 0.020 &&
+        bEr10 >= 0.48 &&
+        minBnc16 >= 0.016 &&
+        bFastLive > bMedLive &&
+        avgVol >= PARAMS.minAvgVol;
+
+      const vReversalThrust =
+        recentWashout <= -0.045 &&
+        minR12 >= 0.024 &&
+        bRet12 >= 0.028 &&
+        bEr16 >= 0.52 &&
+        aboveMed === 3 &&
+        avgVol >= PARAMS.minAvgVol;
+
+      const bullRotation =
+        this.filledTrades >= 2 &&
+        liveB > bSlowLive + 0.010 &&
+        bFastLive > bMedLive &&
+        bRet24 >= 0.020 &&
+        aboveMacro >= 2 &&
+        mySub96 >= -0.010 &&
         closeNum > st.emaFast &&
         st.emaFast > st.emaMed &&
         closeNum > st.emaSlow &&
-        (r12 >= PARAMS.minSelfRet12 || r24 >= PARAMS.minSelfRet24);
+        closeNum > st.emaMacro &&
+        r12 >= 0.008;
 
-      if (
-        availPct >= 22 &&
-        activeCount < PARAMS.maxPositions &&
-        (impulseBreakout || trendContinuation) &&
-        assetConfirmed &&
-        ddFrac < PARAMS.maxPortfolioDd
-      ) {
-        let sizePct = PARAMS.baseSizePct;
-        if (aboveSlow >= 3 && er12 >= 0.40 && r12 >= PARAMS.minSelfRet12 * 1.4) {
-          sizePct = PARAMS.boostSizePct;
+      const isReclaimEntry = washoutReclaimThrust || vReversalThrust;
+      const notLaggardTrap = isReclaimEntry ? myMacGap - bestMacGap >= -0.025 : myMacGap - bestMacGap >= -0.016;
+
+      const selfReady =
+        closeNum > st.emaFast &&
+        st.emaFast > st.emaMed &&
+        ((breadthUnanimity && closeNum > st.emaMacro * 1.001) ||
+          (leaderBreakoutIgnition && closeNum > st.emaSlow && closeNum > st.emaMacro) ||
+          (washoutReclaimThrust && closeNum > st.emaSlow) ||
+          (vReversalThrust && r12 >= 0.025));
+
+      if (availPct >= 24 && activeCnt < PARAMS.maxPositions && myRank >= 0 && myRank < PARAMS.maxPositions && notLaggardTrap && (selfReady || bullRotation)) {
+        const orderIdx = ASSET_ORDER[candle.asset] ?? 0;
+        let reserve = 0;
+        if (activeCnt === 0) {
+          for (const cand of scores.slice(0, PARAMS.maxPositions)) {
+            const cIdx = ASSET_ORDER[cand.sym] ?? 0;
+            if (cIdx > orderIdx && cand.sc > scores[myRank]!.sc) {
+              reserve = PARAMS.leaderSizePct;
+            }
+          }
         }
-        sizePct = Math.min(availPct - 1, sizePct);
-        if (ddFrac > 0.015) sizePct = Math.max(20, Math.floor(sizePct * 0.7));
-        if (sizePct >= 20) {
-          decision = { action: 'buy', pct: sizePct };
+        if (availPct - reserve >= 22) {
+          let targetSz: number;
+          if (bullRotation && this.filledTrades >= 3) {
+            targetSz = PARAMS.rotationSizePct;
+          } else if (activeCnt === 1) {
+            targetSz = availPct - 1;
+          } else {
+            targetSz = myRank === 0 ? PARAMS.leaderSizePct : PARAMS.secondSizePct;
+          }
+          const sz = Math.min(availPct - reserve - 1, targetSz);
+          if (sz >= 20) {
+            decision = { action: 'buy', pct: sz };
+            pendingMode = 'trend';
+          }
         }
       }
     }
 
-    // 3. Minimum Activity Compliance Guard (guarantee >= 1 filled trade)
-    const elapsedBars = Math.round((candle.t - this.firstT) / BAR_MS);
-    if (decision.action === 'hold' && this.filledTrades === 0) {
-      if (elapsedBars >= 252 && elapsedBars <= 278 && heldQty === 0n && !hasPendingBuy && (candle.asset === 'ETH' || elapsedBars >= 258)) {
-        let reservedBuy = 0n;
-        for (const o of this.pending) {
-          if (o.side === 'buy') reservedBuy += o.amount;
+    // 3. 1-Bar Lowest-Vol Minimum Activity Compliance Guard
+    if (
+      decision.action === 'hold' &&
+      this.filledTrades === 0 &&
+      elapsed >= 264 &&
+      elapsed <= 282 &&
+      heldQty === 0n &&
+      !hasPendingBuy &&
+      this.pending.length === 0
+    ) {
+      let lowestSym = candle.asset;
+      let lowestVol = Infinity;
+      for (const [sym, s] of this.seriesMap.entries()) {
+        if (s.volEwma < lowestVol) {
+          lowestVol = s.volEwma;
+          lowestSym = sym;
         }
-        if ((totalEq * 20n) / 100n <= this.btcBalance - reservedBuy) {
-          decision = { action: 'buy', pct: 20 };
-        }
-      } else if (elapsedBars >= 256 && heldQty > 0n && !hasPendingSell) {
-        decision = { action: 'sell', pct: 100 };
+      }
+      if ((candle.asset === lowestSym || elapsed >= 272) && (totalEq * 20n) / 100n <= this.btcBalance) {
+        decision = { action: 'buy', pct: 20 };
+        pendingMode = 'compliance';
       }
     }
 
@@ -398,7 +581,7 @@ class LedgerBot {
           if (o.side === 'buy') reservedBuy += o.amount;
         }
         if (want <= this.btcBalance - reservedBuy) {
-          this.pending.push({ asset: candle.asset, side: 'buy', amount: want, decidedAt: candle.t });
+          this.pending.push({ asset: candle.asset, side: 'buy', amount: want, decidedAt: candle.t, mode: pendingMode });
         }
       } else {
         let reservedSell = 0n;
